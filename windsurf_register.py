@@ -67,6 +67,15 @@ DEFAULT_DISPLAY_NAME_LENGTH = 10
 DEFAULT_MAIL_POLL_INTERVAL_SECONDS = 5
 DEFAULT_MAIL_POLL_TIMEOUT_SECONDS = 180
 DEFAULT_POOL_API_BASE_URL = "http://localhost:3003"
+DEFAULT_POOL_API_KEY = ""
+PLACEHOLDER_BASE_URLS = {
+    "https://your-cloudmail-host/",
+    "https://你的真实-cloudmail-地址",
+}
+PLACEHOLDER_DOMAINS = {
+    "example.com",
+    "你的真实收信域名",
+}
 VERIFICATION_CODE_REGEXES = [
     re.compile(r"(?<!\d)(\d{6})(?!\d)"),
     re.compile(r"code[^0-9]{0,24}(\d{6})(?!\d)", re.IGNORECASE),
@@ -184,6 +193,16 @@ def load_env_file(path: Path) -> dict[str, str]:
     merged = dict(values)
     merged.update({key: value for key, value in os.environ.items() if value})
     return merged
+
+
+def resolve_setting(
+    values: dict[str, str],
+    cli_value: str | None,
+    key: str,
+) -> str:
+    if cli_value is None:
+        return (values.get(key) or "").strip()
+    return cli_value.strip()
 
 
 def read_int_setting(
@@ -330,6 +349,7 @@ class RuntimeConfig:
     timeout: int
     skymail: SkyMailConfig
     pool_api_base_url: str
+    pool_api_key: str
 
 
 @dataclass
@@ -562,10 +582,16 @@ class WindsurfRegistrar:
 
     def post_auth(self, auth1_token: str) -> dict[str, str]:
         payload = encode_len_field(1, auth1_token)
+        headers = self._proto_headers()
+        headers.update(
+            {
+                "x-devin-auth1-token": auth1_token,
+            }
+        )
         response = self.session.post(
             POST_AUTH_URL,
             data=payload,
-            headers=self._proto_headers(),
+            headers=headers,
             timeout=self.timeout,
         )
         response.raise_for_status()
@@ -633,19 +659,35 @@ class WindsurfRegistrar:
         return extract_pool_token_from_text(response.text)
 
 
-def load_skymail_config(env_file: Path) -> SkyMailConfig:
+def load_skymail_config(env_file: Path, args: argparse.Namespace | None = None) -> SkyMailConfig:
     values = load_env_file(env_file)
     required = {
-        "CLOUDMAIL_BASE_URL": values.get("CLOUDMAIL_BASE_URL", "").strip(),
-        "CLOUDMAIL_ADMIN_EMAIL": values.get("CLOUDMAIL_ADMIN_EMAIL", "").strip(),
-        "CLOUDMAIL_ADMIN_PASSWORD": values.get("CLOUDMAIL_ADMIN_PASSWORD", "").strip(),
-        "CLOUDMAIL_DOMAIN": values.get("CLOUDMAIL_DOMAIN", "").strip(),
+        "CLOUDMAIL_BASE_URL": resolve_setting(
+            values, getattr(args, "cloudmail_base_url", None), "CLOUDMAIL_BASE_URL"
+        ),
+        "CLOUDMAIL_ADMIN_EMAIL": resolve_setting(
+            values, getattr(args, "cloudmail_admin_email", None), "CLOUDMAIL_ADMIN_EMAIL"
+        ),
+        "CLOUDMAIL_ADMIN_PASSWORD": resolve_setting(
+            values, getattr(args, "cloudmail_admin_password", None), "CLOUDMAIL_ADMIN_PASSWORD"
+        ),
+        "CLOUDMAIL_DOMAIN": resolve_setting(
+            values, getattr(args, "cloudmail_domain", None), "CLOUDMAIL_DOMAIN"
+        ),
     }
     missing = [key for key, value in required.items() if not value]
     if missing:
         raise RuntimeError(f"Missing required env values in {env_file}: {', '.join(missing)}")
-    if "your-cloudmail-host" in required["CLOUDMAIL_BASE_URL"]:
-        raise RuntimeError(f"Fill CLOUDMAIL_BASE_URL in {env_file} before running the script.")
+    if required["CLOUDMAIL_BASE_URL"] in PLACEHOLDER_BASE_URLS:
+        raise RuntimeError(
+            "CLOUDMAIL_BASE_URL is still a placeholder. "
+            "Set a real CloudMail OpenAPI host in .env, export it, or pass --cloudmail-base-url."
+        )
+    if required["CLOUDMAIL_DOMAIN"] in PLACEHOLDER_DOMAINS:
+        raise RuntimeError(
+            "CLOUDMAIL_DOMAIN is still a placeholder. "
+            "Set a real mailbox domain in .env, export it, or pass --cloudmail-domain."
+        )
     return SkyMailConfig(
         base_url=required["CLOUDMAIL_BASE_URL"].rstrip("/"),
         admin_email=required["CLOUDMAIL_ADMIN_EMAIL"],
@@ -681,14 +723,30 @@ def load_skymail_config(env_file: Path) -> SkyMailConfig:
     )
 
 
-def load_pool_api_base_url(env_file: Path) -> str:
+def load_pool_api_base_url(env_file: Path, args: argparse.Namespace | None = None) -> str:
     values = load_env_file(env_file)
-    return (values.get("WINDSURF_POOL_API_BASE_URL", "") or DEFAULT_POOL_API_BASE_URL).rstrip("/")
+    configured = resolve_setting(
+        values,
+        getattr(args, "windsurf_pool_api_base_url", None),
+        "WINDSURF_POOL_API_BASE_URL",
+    )
+    return (configured or DEFAULT_POOL_API_BASE_URL).rstrip("/")
+
+
+def load_pool_api_key(env_file: Path, args: argparse.Namespace | None = None) -> str:
+    values = load_env_file(env_file)
+    configured = resolve_setting(
+        values,
+        getattr(args, "windsurf_pool_api_key", None),
+        "WINDSURF_POOL_API_KEY",
+    )
+    return (configured or DEFAULT_POOL_API_KEY).strip()
 
 
 def import_into_windsurf_pool(
     *,
     base_url: str,
+    api_key: str,
     timeout: int,
     tokens: list[str],
 ) -> PoolImportResult:
@@ -699,9 +757,12 @@ def import_into_windsurf_pool(
             continue
         seen.add(token)
         try:
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
             response = requests.post(
                 f"{base_url}/auth/login",
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 json={"token": token},
                 timeout=timeout,
             )
@@ -709,7 +770,14 @@ def import_into_windsurf_pool(
             payload = response.json()
             return PoolImportResult(token=token, response=payload)
         except Exception as exc:
-            errors.append(f"{token[:16]}...: {exc}")
+            response = getattr(exc, "response", None)
+            if response is not None:
+                response_body = (response.text or "").strip().replace("\n", " ")[:240]
+                errors.append(
+                    f"{token[:16]}...: HTTP {response.status_code} {response_body or str(exc)}"
+                )
+            else:
+                errors.append(f"{token[:16]}...: {exc}")
     raise RuntimeError(
         "Failed to import account into WindsurfPoolAPI via /auth/login. "
         f"Tried {len(seen)} token candidate(s). Errors: {' | '.join(errors)}"
@@ -718,8 +786,9 @@ def import_into_windsurf_pool(
 
 def resolve_runtime_args(args: argparse.Namespace) -> RuntimeConfig:
     env_file = args.env_file or Path(".env")
-    skymail_config = load_skymail_config(env_file)
-    pool_api_base_url = load_pool_api_base_url(env_file)
+    skymail_config = load_skymail_config(env_file, args)
+    pool_api_base_url = load_pool_api_base_url(env_file, args)
+    pool_api_key = load_pool_api_key(env_file, args)
 
     count = args.count if args.count is not None else prompt_int("Register count", 1)
     if count < 1:
@@ -734,6 +803,7 @@ def resolve_runtime_args(args: argparse.Namespace) -> RuntimeConfig:
         timeout=args.timeout,
         skymail=skymail_config,
         pool_api_base_url=pool_api_base_url,
+        pool_api_key=pool_api_key,
     )
 
 
@@ -884,6 +954,7 @@ def register_one_account(
 
     pool_import = import_into_windsurf_pool(
         base_url=runtime.pool_api_base_url,
+        api_key=runtime.pool_api_key,
         timeout=runtime.timeout,
         tokens=[
             show_auth_token or "",
@@ -988,6 +1059,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="HTTP timeout in seconds",
     )
+    parser.add_argument("--cloudmail-base-url", help="CloudMail OpenAPI base URL")
+    parser.add_argument("--cloudmail-admin-email", help="CloudMail admin email")
+    parser.add_argument("--cloudmail-admin-password", help="CloudMail admin password")
+    parser.add_argument("--cloudmail-domain", help="Mailbox domain used for registration")
+    parser.add_argument("--windsurf-pool-api-base-url", help="Windsurf pool import base URL")
+    parser.add_argument("--windsurf-pool-api-key", help="Windsurf pool import API key")
     return parser
 
 

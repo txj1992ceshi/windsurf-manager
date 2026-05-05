@@ -1,0 +1,18 @@
+services:
+  windsurf-manager-control:
+    build:
+      context: .
+      dockerfile: Dockerfile.control
+    container_name: windsurf-manager-control
+    ports:
+      - "3310:3310"
+    environment:
+      CONTROL_PORT: "3310"
+      # 容器里访问宿主机 SSH 隧道时，必须走 host.docker.internal 而不是 127.0.0.1
+      WINDSURF_POOL_API_BASE_URL: "http://host.docker.internal:3003"
+    volumes:
+      - ./.env:/app/.env
+      - ./auth_output:/app/auth_output
+      - ./control_state:/app/control_state
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

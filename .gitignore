@@ -7,6 +7,7 @@ __pycache__/
 !.env.example
 
 auth_output/
+control_state/
 .camoufox-pricing-queue/
 .chrome-windsurf-profile/
 
